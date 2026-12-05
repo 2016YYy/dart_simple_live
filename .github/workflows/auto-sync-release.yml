@@ -1,0 +1,155 @@
+name: Auto Sync Upstream & Release Build
+
+# 每 6 小时自动同步上游 master，有新提交则打包 Android（手机 + TV）并发布 Release；
+# 也支持在 Actions 页面手动触发。
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: '上游无更新时也强制打包一次'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: xiaoyaocz/dart_simple_live
+  UPSTREAM_BRANCH: master
+  FORK_BRANCH: master
+
+jobs:
+  sync:
+    name: Sync upstream to fork
+    runs-on: ubuntu-latest
+    outputs:
+      has_update: ${{ steps.check.outputs.has_update }}
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/${{ env.UPSTREAM }}.git
+          git fetch upstream ${{ env.UPSTREAM_BRANCH }} --tags
+
+      - name: Check whether upstream moved
+        id: check
+        run: |
+          behind=$(git rev-list --count HEAD..upstream/${{ env.UPSTREAM_BRANCH }})
+          sha=$(git rev-parse upstream/${{ env.UPSTREAM_BRANCH }})
+          echo "behind=$behind"
+          echo "upstream_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${sha:0:7}" >> "$GITHUB_OUTPUT"
+          if [ "$behind" -gt 0 ]; then
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream into fork
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          # 优先快进；若 fork 存在分叉则做合并，出现冲突直接失败，不强行覆盖本地提交
+          git merge --ff-only upstream/${{ env.UPSTREAM_BRANCH }} || \
+          git merge upstream/${{ env.UPSTREAM_BRANCH }} --no-edit
+          git push origin HEAD:${{ env.FORK_BRANCH }}
+
+  build:
+    name: Build Android (App + TV) and Release
+    needs: sync
+    # 上游有更新，或手动勾选了强制打包
+    if: needs.sync.outputs.has_update == 'true' || github.event.inputs.force_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Flutter 3.38
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.x
+          cache: true
+
+      - name: Prepare debug signing keystore
+        id: keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          KS="$HOME/.android/debug.keystore"
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -v -keystore "$KS" -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          echo "ks=$KS" >> "$GITHUB_OUTPUT"
+          # 为手机 App 写签名配置
+          printf 'storeFile=%s\nstorePassword=android\nkeyPassword=android\nkeyAlias=androiddebugkey\n' \
+            "$KS" > simple_live_app/android/key.properties
+          # 为 TV App 写签名配置
+          printf 'storeFile=%s\nstorePassword=android\nkeyPassword=android\nkeyAlias=androiddebugkey\n' \
+            "$KS" > simple_live_tv_app/android/key.properties
+
+      - name: Resolve App packages
+        run: cd simple_live_app && flutter pub get
+
+      - name: Build App release APK (split per ABI)
+        run: cd simple_live_app && flutter build apk --release --split-per-abi
+
+      - name: Resolve TV packages
+        run: cd simple_live_tv_app && flutter pub get
+
+      - name: Build TV release APK (split per ABI)
+        run: cd simple_live_tv_app && flutter build apk --release --split-per-abi
+
+      - name: List build artifacts
+        run: |
+          echo "== App APK =="
+          ls -1 simple_live_app/build/app/outputs/flutter-apk/*.apk || true
+          echo "== TV APK =="
+          ls -1 simple_live_tv_app/build/app/outputs/flutter-apk/*.apk || true
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: auto-latest
+          name: "Auto Build ${{ needs.sync.outputs.short_sha }}"
+          make_latest: true
+          body: |
+            自动同步上游 ${{ env.UPSTREAM }}@${{ needs.sync.outputs.upstream_sha }} 后构建。
+
+            - 上游提交：https://github.com/${{ env.UPSTREAM }}/commit/${{ needs.sync.outputs.upstream_sha }}
+            - 包含：手机 App（simple_live_app）+ Android TV（simple_live_tv_app），按 ABI 分包。
+            - 签名：CI 自动生成的调试密钥自签，可直接安装；正式上架请替换为自有 keystore。
+          files: |
+            simple_live_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            simple_live_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            simple_live_app/build/app/outputs/flutter-apk/app-x86_64-release.apk
+            simple_live_tv_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            simple_live_tv_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            simple_live_tv_app/build/app/outputs/flutter-apk/app-x86_64-release.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
