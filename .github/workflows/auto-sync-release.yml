@@ -34,6 +34,7 @@ jobs:
         with:
           ref: ${{ env.FORK_BRANCH }}
           token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
 
       - name: Configure git identity
         run: |
