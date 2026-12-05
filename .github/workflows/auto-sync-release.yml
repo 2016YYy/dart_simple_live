@@ -126,6 +126,14 @@ jobs:
       - name: Build TV release APK (split per ABI)
         run: cd simple_live_tv_app && flutter build apk --release --split-per-abi
 
+      - name: Rename TV APKs to avoid name clash with phone APKs
+        run: |
+          cd simple_live_tv_app/build/app/outputs/flutter-apk
+          for f in app-armeabi-v7a-release.apk app-arm64-v8a-release.apk app-x86_64-release.apk; do
+            [ -f "$f" ] && mv "$f" "tv-$f"
+          done
+          ls -1 *.apk
+
       - name: List build artifacts
         run: |
           echo "== App APK =="
@@ -149,8 +157,8 @@ jobs:
             simple_live_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
             simple_live_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
             simple_live_app/build/app/outputs/flutter-apk/app-x86_64-release.apk
-            simple_live_tv_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
-            simple_live_tv_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-            simple_live_tv_app/build/app/outputs/flutter-apk/app-x86_64-release.apk
+            simple_live_tv_app/build/app/outputs/flutter-apk/tv-app-armeabi-v7a-release.apk
+            simple_live_tv_app/build/app/outputs/flutter-apk/tv-app-arm64-v8a-release.apk
+            simple_live_tv_app/build/app/outputs/flutter-apk/tv-app-x86_64-release.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
